@@ -1,0 +1,3 @@
+Indian Supreme Court Judgments dataset by Dattam Labs contributors, CC BY 4.0
+Source: https://github.com/vanga/indian-supreme-court-judgments
+License: https://creativecommons.org/licenses/by/4.0/
