@@ -1,0 +1,15 @@
+import{MarkerType,type Edge,type Node}from"@xyflow/react";
+import type{Community,GraphData,GraphEdge,GraphNode}from"./types";
+
+const palette:Record<string,string>={called:"#60a5fa",messaged:"#a78bfa",contacted:"#38bdf8",uses:"#f59e0b",owns:"#f97316",registered_to:"#fb7185",transferred_money_to:"#34d399",received_money_from:"#10b981",seen_at:"#c084fc",located_at:"#8b5cf6",member_of:"#22c55e",employed_by:"#14b8a6",associated_with:"#94a3b8",mentioned_with:"#64748b",participant_in:"#eab308"};
+export function edgeVisual(edge:GraphEdge){const predicted=edge.information_status==="predicted",rejected=edge.review_status==="rejected",co=edge.predicate==="mentioned_with";return{stroke:rejected?"#ef4444":palette[edge.predicate]??"#78909c",strokeDasharray:predicted?"8 6":co?"2 6":undefined,opacity:Math.max(.2,Math.min(1,edge.confidence)),strokeWidth:edge.review_status==="confirmed"?2.4:1.5};}
+export function stableTopologyLayout(graph:GraphData,communities:Community[]=[]):Map<string,{x:number;y:number}>{
+ const ids=graph.nodes.map(n=>String(n.id)).sort();const incoming=new Map(ids.map(id=>[id,0]));const adjacent=new Map(ids.map(id=>[id,[]as string[]]));
+ graph.edges.forEach(e=>{if(adjacent.has(e.source)&&adjacent.has(e.target)){adjacent.get(e.source)!.push(e.target);adjacent.get(e.target)!.push(e.source);incoming.set(e.target,(incoming.get(e.target)??0)+1)}});
+ const roots=ids.filter(id=>(incoming.get(id)??0)===0).sort();const queue=[...roots,...ids.filter(id=>!roots.includes(id))];const level=new Map<string,number>();
+ queue.forEach(seed=>{if(level.has(seed))return;level.set(seed,0);const pending=[seed];while(pending.length){const current=pending.shift()!;for(const next of adjacent.get(current)!.sort()){if(!level.has(next)){level.set(next,(level.get(current)??0)+1);pending.push(next)}}}});
+ const communityBy=new Map(communities.flatMap(c=>c.entity_ids.map(id=>[String(id),c.community_id]as const)));const groups=new Map<number,string[]>();ids.forEach(id=>{const key=(level.get(id)??0)*100+(communityBy.get(id)??0);groups.set(key,[...(groups.get(key)??[]),id])});const positions=new Map<string,{x:number;y:number}>();
+ [...groups.entries()].sort(([a],[b])=>a-b).forEach(([key,members])=>members.sort().forEach((id,index)=>positions.set(id,{x:(key%100)*34+(key/100|0)*260,y:index*112+(key%100)*28})));
+ return positions;
+}
+export function mapFlow(graph:GraphData,communities:Community[]=[]):{nodes:Node[];edges:Edge[]}{const positions=stableTopologyLayout(graph,communities);const nodes=graph.nodes.map(item=>({id:String(item.id),type:item.node_kind,position:positions.get(String(item.id))??{x:0,y:0},data:{label:item.value,entityType:item.type,eventType:item.event_type,reviewStatus:item.review_status,communityId:communities.find(c=>c.entity_ids.includes(Number(item.id)))?.community_id}}));const edges=graph.edges.map(item=>{const visual=edgeVisual(item);return{id:item.id,source:item.source,target:item.target,label:item.predicate.replaceAll("_"," "),type:"smoothstep",markerEnd:{type:MarkerType.ArrowClosed,color:visual.stroke},animated:false,style:visual,labelStyle:{fill:"#aab7bd",fontSize:9},data:{record:item}}});return{nodes,edges}}

@@ -28,3 +28,17 @@ python training/prepare_chunks.py --size 2000 --overlap 200
 These are judgments, not FIRs or CDRs. They are useful for Indian criminal-case language, people, parties, and organizations, but contain very few phone or vehicle examples. The generated entities are weak labels and have `labels_reviewed: false`; do not treat them as a gold fine-tuning set until a human reviewer corrects them. A production extractor should combine this corpus with reviewed FIR, CDR, financial, vehicle, and phone examples.
 
 The corpus is attributed to the Indian Supreme Court Judgments dataset by Dattam Labs contributors and remains governed by CC BY 4.0.
+
+## Reviewed annotation programme
+
+Use `schemas/annotation.schema.json` for new annotations. Required tasks are reviewed entity spans, aliases and same-entity pairs, different-entity hard negatives, directed relations, no-relation and negated examples, evidence passages, events and participant roles, and investigator-reviewed alert outcomes.
+
+Assign train/validation/test splits by `case_group` or document ID. Never randomly split chunks from the same judgment across partitions. The current `labels_reviewed: false` examples must never be relabelled as gold without an actual human decision.
+
+After exporting reviewed application data with `python -m app.exports.training`, run:
+
+```powershell
+python training/validate_dataset.py data/reviewed_exports/*.jsonl
+```
+
+The validator reports missing provenance, overlapping case groups, invalid offsets, unsupported labels, duplicates, class imbalance, and unreviewed records presented as gold.

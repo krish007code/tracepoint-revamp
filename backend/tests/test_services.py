@@ -41,7 +41,7 @@ def test_processing_builds_queryable_graph(tmp_path: Path):
         status = connection.execute("SELECT processing_status FROM documents").fetchone()[0]
     assert status == "done"
     assert len(graph["nodes"]) == 3
-    assert len(graph["edges"]) == 3
+    assert len(graph["edges"]) == 0
     assert ids and "Raj Kumar" in summary
 
 
@@ -51,7 +51,7 @@ def test_normalization_is_stable():
     assert normalize("person", "Raj Kumar") == "rajkumar"
 
 
-def test_mapping_only_links_entities_from_same_evidence_chunk(tmp_path: Path):
+def test_entity_only_extraction_never_creates_chunk_clique(tmp_path: Path):
     database = Database(tmp_path / "chunk-map.db")
     database.initialize()
     with database.connect() as connection:
@@ -59,5 +59,5 @@ def test_mapping_only_links_entities_from_same_evidence_chunk(tmp_path: Path):
             "INSERT INTO documents(filename,source_type,raw_text) VALUES ('case.fir','fir','test')"
         ).lastrowid
         DocumentProcessor(ChunkAwareExtractor(), AuditLedger()).process(connection, document_id, "test", "fir")
-        edges = connection.execute("SELECT relationship_type FROM relationships").fetchall()
-    assert [row["relationship_type"] for row in edges] == ["person_organization_link"]
+        edges = connection.execute("SELECT predicate FROM relations").fetchall()
+    assert edges == []

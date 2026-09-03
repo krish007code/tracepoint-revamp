@@ -1,18 +1,15 @@
-import type { DocumentAnalysis, DocumentRecord, EntityDetail, GraphData, HistoryRecord } from "./types";
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
-async function request<T>(path:string, init?:RequestInit):Promise<T> {
-  const response=await fetch(`${API_URL}${path}`,{...init,cache:"no-store"});
-  const payload=await response.json().catch(()=>({}));
-  if(!response.ok){const detail=payload.detail?.error??payload.detail??payload.error;throw new Error(typeof detail==="string"?detail:`Request failed (${response.status})`)}
-  return payload as T;
-}
+import type{AlertRecord,Community,DocumentAnalysis,DocumentRecord,EntityDetail,GraphData,GraphFilters,HistoryRecord,InfluenceResponse,MergeCandidate,RelationDetail,ReviewStatus,TimelineEvent}from"./types";
+const API_URL=process.env.NEXT_PUBLIC_API_URL??"http://127.0.0.1:8000";
+async function request<T>(path:string,init?:RequestInit):Promise<T>{const response=await fetch(`${API_URL}${path}`,{...init,cache:"no-store"});const payload=await response.json().catch(()=>({}));if(!response.ok){const detail=payload.detail?.error??payload.detail??payload.error;throw new Error(typeof detail==="string"?detail:`Request failed (${response.status})`)}return payload as T}
+function params(values:Record<string,string|number|boolean|undefined>){const query=new URLSearchParams();Object.entries(values).forEach(([key,value])=>{if(value!==undefined&&value!=="")query.set(key,String(value))});return query.toString()}
 export const api={
-  files:()=>request<DocumentRecord[]>("/files"), graph:()=>request<GraphData>("/graph"), history:()=>request<HistoryRecord[]>("/history"),
-  entity:(id:number)=>request<EntityDetail>(`/entities/${id}`),
-  documentAnalysis:(id:number)=>request<DocumentAnalysis>(`/files/${id}/analysis`),
-  structured:(id:number)=>request<Record<string,unknown>>(`/files/${id}/structured`),
-  retry:(id:number)=>request<DocumentRecord>(`/files/${id}/retry`,{method:"POST"}),
-  remove:(id:number)=>request<{id:number;deleted:boolean;stored_file_removed:boolean}>(`/files/${id}`,{method:"DELETE"}),
-  query:(query_text:string)=>request<HistoryRecord>("/query",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query_text})}),
-  upload:(file:File,sourceType:string)=>{const data=new FormData();data.append("file",file);data.append("source_type",sourceType);return request<DocumentRecord>("/files",{method:"POST",body:data})},
+ files:()=>request<DocumentRecord[]>("/files"),history:()=>request<HistoryRecord[]>("/history"),
+ graph:(filters:GraphFilters)=>request<GraphData>(`/graph?${params({entity_types:filters.entityTypes.join(","),predicates:filters.predicates.join(","),min_confidence:filters.minConfidence,review_status:filters.reviewStatus.join(","),date_from:filters.dateFrom,date_to:filters.dateTo,document_id:filters.documentId,depth:filters.depth,include_events:filters.includeEvents,include_predictions:filters.includePredictions,include_rejected:filters.includeRejected})}`),
+ entity:(id:number)=>request<EntityDetail>(`/entities/${id}`),timeline:(entityId?:number)=>request<TimelineEvent[]>(`/analytics/timeline${entityId?`?entity_id=${entityId}`:""}`),
+ relation:(id:number)=>request<RelationDetail>(`/relations/${id}`),reviewRelation:(id:number,status:ReviewStatus)=>request(`/relations/${id}/review`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({review_status:status,reviewer_role:"investigator"})}),
+ alerts:()=>request<AlertRecord[]>("/alerts"),alert:(id:number)=>request<AlertRecord>(`/alerts/${id}`),reviewAlert:(id:number,status:ReviewStatus)=>request(`/alerts/${id}/review`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({review_status:status,reviewer_role:"investigator"})}),runPatterns:()=>request<{alert_ids:number[]}>("/analytics/run-patterns",{method:"POST"}),
+ merges:()=>request<MergeCandidate[]>("/entity-merge-candidates"),approveMerge:(id:number)=>request(`/entity-merge-candidates/${id}/approve`,{method:"POST"}),rejectMerge:(id:number)=>request(`/entity-merge-candidates/${id}/reject`,{method:"POST"}),
+ influence:()=>request<InfluenceResponse>("/analytics/influencers"),communities:()=>request<Community[]>("/analytics/communities"),
+ documentAnalysis:(id:number)=>request<DocumentAnalysis>(`/files/${id}/analysis`),structured:(id:number)=>request<Record<string,unknown>>(`/files/${id}/structured`),retry:(id:number)=>request<DocumentRecord>(`/files/${id}/retry`,{method:"POST"}),remove:(id:number)=>request<{id:number;deleted:boolean;stored_file_removed:boolean}>(`/files/${id}`,{method:"DELETE"}),
+ query:(query_text:string)=>request<HistoryRecord>("/query",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query_text})}),upload:(file:File,sourceType:string)=>{const data=new FormData();data.append("file",file);data.append("source_type",sourceType);return request<DocumentRecord>("/files",{method:"POST",body:data})}
 };

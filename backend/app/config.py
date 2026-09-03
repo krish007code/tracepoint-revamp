@@ -21,6 +21,18 @@ class Settings:
     llm_max_chunks: int = 50
     llm_num_ctx: int = 4096
     llm_num_predict: int = 1024
+    chunk_overlap: int = 200
+    extractor_backend: str = "hybrid"
+    source_reliability_narrative: float = 0.75
+    source_reliability_structured: float = 0.98
+    graph_default_limit: int = 250
+    alert_contact_burst_threshold: int = 5
+    alert_shared_identifier_threshold: int = 3
+    alert_amount_thresholds: str = "50000,100000"
+    isolation_forest_enabled: bool = False
+    isolation_forest_min_samples: int = 100
+    isolation_forest_contamination: float = 0.05
+    influence_weights_json: str = '{"pagerank":0.25,"betweenness":0.2,"weighted_degree":0.15,"closeness":0.1,"coreness":0.1,"relation_diversity":0.08,"source_diversity":0.07,"bridge_score":0.03,"temporal_activity":0.02}'
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -35,4 +47,16 @@ class Settings:
             llm_max_chunks=int(os.getenv("TRACEPOINT_LLM_MAX_CHUNKS", "50")),
             llm_num_ctx=int(os.getenv("TRACEPOINT_LLM_NUM_CTX", "4096")),
             llm_num_predict=int(os.getenv("TRACEPOINT_LLM_NUM_PREDICT", "1024")),
+            chunk_overlap=int(os.getenv("TRACEPOINT_CHUNK_OVERLAP", "200")),
+            extractor_backend=os.getenv("TRACEPOINT_EXTRACTOR_BACKEND", "hybrid"),
+            source_reliability_narrative=float(os.getenv("TRACEPOINT_SOURCE_RELIABILITY_NARRATIVE", ".75")),
+            source_reliability_structured=float(os.getenv("TRACEPOINT_SOURCE_RELIABILITY_STRUCTURED", ".98")),
+            graph_default_limit=int(os.getenv("TRACEPOINT_GRAPH_DEFAULT_LIMIT", "250")),
+            alert_contact_burst_threshold=int(os.getenv("TRACEPOINT_ALERT_CONTACT_BURST_THRESHOLD", "5")),
+            alert_shared_identifier_threshold=int(os.getenv("TRACEPOINT_ALERT_SHARED_IDENTIFIER_THRESHOLD", "3")),
+            alert_amount_thresholds=os.getenv("TRACEPOINT_ALERT_AMOUNT_THRESHOLDS", "50000,100000"),
+            isolation_forest_enabled=_boolean("TRACEPOINT_ISOLATION_FOREST_ENABLED"),
+            isolation_forest_min_samples=int(os.getenv("TRACEPOINT_ISOLATION_FOREST_MIN_SAMPLES", "100")),
+            isolation_forest_contamination=float(os.getenv("TRACEPOINT_ISOLATION_FOREST_CONTAMINATION", ".05")),
+            influence_weights_json=os.getenv("TRACEPOINT_INFLUENCE_WEIGHTS", '{"pagerank":0.25,"betweenness":0.2,"weighted_degree":0.15,"closeness":0.1,"coreness":0.1,"relation_diversity":0.08,"source_diversity":0.07,"bridge_score":0.03,"temporal_activity":0.02}'),
         )

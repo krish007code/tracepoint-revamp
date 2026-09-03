@@ -1,0 +1,4 @@
+# Optional local-only adapters. Install manually; Trace Point never downloads model weights.
+scikit-learn>=1.5,<2
+sentence-transformers>=3,<6
+gliner>=0.2,<1

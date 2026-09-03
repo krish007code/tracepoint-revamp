@@ -12,3 +12,7 @@ training_data/raw_metadata/
 node_modules/
 .next/
 out/
+reviewed_exports/
+*.joblib
+*.pt
+*.safetensors
