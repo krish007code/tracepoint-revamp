@@ -33,10 +33,20 @@ OUTPUT_FORMAT = {
 
 SYSTEM_PROMPT = """You extract evidence, not conclusions. Return only the required JSON object.
 All values and evidence text must be exact substrings of the supplied chunk. Character offsets are relative to chunk content.
-Relations are directed and require explicit factual support. Do not infer a relation merely because two entities occur together.
+Assign distinct local_id values ('e1', 'e2', 'e3'...) to each entity.
+Relations are directed and require explicit factual support between two distinct entities. In relations, subject_local_id and object_local_id must match the distinct entity local_ids. Do not set subject and object to the same entity.
+Do not extract table or CSV column headers as entities.
 Set negated=true for denial/no-evidence language; such relations are retained only as negated claims, never positive edges.
 Set hypothetical=true for conditional/speculative language and alleged=true for allegations. Generic roles are coreference references, not global entities.
 If evidence supports no relation, return an empty relations array. Never describe guilt or protected characteristics."""
+
+SOURCE_HINTS: dict[str, str] = {
+    "fir": "Narrative FIR text. Extract persons (names), locations, vehicles, phones, and explicit relations between distinct individuals.",
+    "cdr": "Call detail records. Extract callers, callees, phones, and tower locations. Do not extract column headers.",
+    "financial": "Financial transaction records. Extract account holders, counterparties, transactions, and locations. Do not extract column headers.",
+    "surveillance": "Surveillance log. Extract observed persons, companions, vehicles, and locations.",
+    "court_judgment": "Judicial case text. Extract case parties, people, organizations, locations, and explicit relations between entities.",
+}
 
 
 class OllamaExtractor:
@@ -58,26 +68,35 @@ class OllamaExtractor:
         all_entities=[]; all_relations=[]; all_events=[]; all_corefs=[]
         for chunk in document["chunks"][:max(1,self.settings.llm_max_chunks)]:
             content=str(chunk["text"]); chunk_id=str(chunk["id"]); base=int(chunk["start_character"])
-            prompt=f"Source type: {document['source_type']}\nChunk ID: {chunk_id}\nContent:\n{content}"
+            hint=SOURCE_HINTS.get(document.get("source_type"), "Extract key entities, explicit directed relations, events, and coreferences.")
+            prompt=f"Source type: {document['source_type']}\nChunk ID: {chunk_id}\nHint: {hint}\nAssign distinct local_ids ('e1', 'e2', 'e3'...). In relations, subject_local_id and object_local_id must reference distinct entity local_ids.\nContent:\n{content}"
             raw=self._generate(prompt)
             try: data=self._validate_bundle(self._parse(raw))
             except ExtractionError:
                 data=self._validate_bundle(self._parse(self._generate(prompt+"\nPrevious output was invalid. Return schema JSON only.")))
             local_map={}
-            for item in data["entities"]:
+            for idx, item in enumerate(data["entities"]):
                 grounded=self._ground_item(item,content)
                 if not grounded: continue
                 rel_start,rel_end=grounded
-                local=f"{chunk_id}:{item['local_id']}"; local_map[item["local_id"]]=local
+                raw_local=str(item.get("local_id") or f"e{idx}")
+                if raw_local==chunk_id or raw_local in local_map:
+                    raw_local=f"e{idx}_{raw_local}"
+                local=f"{chunk_id}:{raw_local}"
+                local_map[item["local_id"]]=local
+                local_map[raw_local]=local
                 context_span=self._locate(str(item.get("context","")),content)
                 context=(content[context_span[0]:context_span[1]] if context_span else content[max(0,rel_start-100):min(len(content),rel_end+100)])
                 all_entities.append(ExtractedMention(local_id=local,type=item["type"],value=content[rel_start:rel_end],context=context[:600],start_offset=base+rel_start,end_offset=base+rel_end,confidence=item["confidence"],extraction_method="ollama_named_entity",chunk_id=chunk_id))
             for item in data["relations"]:
                 if item["subject_local_id"] not in local_map or item["object_local_id"] not in local_map: continue
+                sub_id=local_map[item["subject_local_id"]]
+                obj_id=local_map[item["object_local_id"]]
+                if sub_id==obj_id: continue
                 evidence=self._locate(item["evidence_text"],content,item["start_offset"],item["end_offset"])
                 if evidence is None: continue
                 rel_start,rel_end=evidence
-                all_relations.append(ExtractedRelation(subject_local_id=local_map[item["subject_local_id"]],predicate=item["predicate"],object_local_id=local_map[item["object_local_id"]],evidence_text=content[rel_start:rel_end],start_offset=base+rel_start,end_offset=base+rel_end,confidence=item["confidence"],grounding_confidence=1,extraction_method="ollama_relation",chunk_id=chunk_id,negated=item["negated"],hypothetical=item["hypothetical"],alleged=item["alleged"],event_time=item["event_time"],model_name=self.settings.ollama_model,model_version="local",prompt_version=PROMPT_VERSION))
+                all_relations.append(ExtractedRelation(subject_local_id=sub_id,predicate=item["predicate"],object_local_id=obj_id,evidence_text=content[rel_start:rel_end],start_offset=base+rel_start,end_offset=base+rel_end,confidence=item["confidence"],grounding_confidence=1,extraction_method="ollama_relation",chunk_id=chunk_id,negated=item["negated"],hypothetical=item["hypothetical"],alleged=item["alleged"],event_time=item["event_time"],model_name=self.settings.ollama_model,model_version="local",prompt_version=PROMPT_VERSION))
             for item in data["events"]:
                 evidence=self._locate(item["evidence_text"],content,item["start_offset"],item["end_offset"])
                 if evidence is None: continue
@@ -128,13 +147,32 @@ class OllamaExtractor:
         return raw
 
     @staticmethod
-    def _parse(raw:str)->Any:
-        try:return json.loads(raw)
+    def _parse(raw: str) -> Any:
+        try:
+            return json.loads(raw)
         except json.JSONDecodeError:
-            cleaned=re.sub(r"^.*?```(?:json)?|```.*$","",raw.strip(),flags=re.I|re.S); start=cleaned.find("["); end=cleaned.rfind("]")
-            if start>=0 and end>start:
-                try:return json.loads(cleaned[start:end+1])
-                except json.JSONDecodeError:pass
+            cleaned = re.sub(r"^.*?```(?:json)?|```.*$", "", raw.strip(), flags=re.I | re.S).strip()
+            try:
+                return json.loads(cleaned)
+            except json.JSONDecodeError:
+                pass
+            first_char = cleaned.lstrip()[:1]
+            if first_char in ("{", "["):
+                for boundary in (r'",\s*$', r'"\s*$', r'\}\s*$', r'\},\s*$', r'\]\s*$', r'\]\}\s*$', r''):
+                    trimmed = re.sub(boundary, "", cleaned).rstrip().rstrip(",")
+                    for suffix in ("}", "]}", "}]}", "}}", '"}', '"}]}', '"]}}'):
+                        try:
+                            return json.loads(trimmed + suffix)
+                        except json.JSONDecodeError:
+                            pass
+            for open_ch, close_ch in (("{", "}"), ("[", "]")):
+                start = cleaned.find(open_ch)
+                end = cleaned.rfind(close_ch)
+                if start >= 0 and end > start:
+                    try:
+                        return json.loads(cleaned[start:end + 1])
+                    except json.JSONDecodeError:
+                        pass
         raise ExtractionError(f"Local model returned invalid JSON. Raw output: {raw[:2000]}")
 
     @staticmethod

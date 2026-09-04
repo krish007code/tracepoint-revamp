@@ -20,7 +20,7 @@ class Settings:
     llm_chunk_chars: int = 2000
     llm_max_chunks: int = 50
     llm_num_ctx: int = 4096
-    llm_num_predict: int = 1024
+    llm_num_predict: int = 2048
     chunk_overlap: int = 200
     extractor_backend: str = "hybrid"
     source_reliability_narrative: float = 0.75
@@ -46,7 +46,7 @@ class Settings:
             llm_chunk_chars=int(os.getenv("TRACEPOINT_LLM_CHUNK_CHARS", "2000")),
             llm_max_chunks=int(os.getenv("TRACEPOINT_LLM_MAX_CHUNKS", "50")),
             llm_num_ctx=int(os.getenv("TRACEPOINT_LLM_NUM_CTX", "4096")),
-            llm_num_predict=int(os.getenv("TRACEPOINT_LLM_NUM_PREDICT", "1024")),
+            llm_num_predict=int(os.getenv("TRACEPOINT_LLM_NUM_PREDICT", "2048")),
             chunk_overlap=int(os.getenv("TRACEPOINT_CHUNK_OVERLAP", "200")),
             extractor_backend=os.getenv("TRACEPOINT_EXTRACTOR_BACKEND", "hybrid"),
             source_reliability_narrative=float(os.getenv("TRACEPOINT_SOURCE_RELIABILITY_NARRATIVE", ".75")),

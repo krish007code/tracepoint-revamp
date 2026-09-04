@@ -8,6 +8,10 @@ from app.extractor import OllamaExtractor
 def test_parser_repairs_fenced_json():
     result = OllamaExtractor._parse('Here is the result:\n```json\n[{"type":"person","value":"A"}]\n```')
     assert result == [{"type": "person", "value": "A"}]
+    obj_result = OllamaExtractor._parse('```json\n{"entities":[{"type":"person","value":"A"}]}\n```')
+    assert obj_result == {"entities": [{"type": "person", "value": "A"}]}
+    truncated = OllamaExtractor._parse('{"entities":[{"type":"person","value":"A"}]')
+    assert truncated == {"entities": [{"type": "person", "value": "A"}]}
 
 
 def test_validation_fails_loudly():
