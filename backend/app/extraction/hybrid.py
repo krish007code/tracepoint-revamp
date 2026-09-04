@@ -19,7 +19,8 @@ class HybridExtractor:
         deterministic = self.deterministic.extract_canonical(document)
         bundles = [deterministic]
         # Clearly structured rows are authoritative and must not be rediscovered by an LLM.
-        structured = document.get("source_type") in {"cdr", "financial", "surveillance"}
+        generated_fir = document.get("source_type") == "fir" and bool(document.get("chunks")) and str(document["chunks"][0].get("text", "")).lstrip().startswith("FIRST INFORMATION REPORT")
+        structured = document.get("source_type") in {"cdr", "financial", "surveillance", "social"} or generated_fir
         if self.named_extractor is not None and not (structured and (deterministic.events or deterministic.relations)):
             bundles.append(self.named_extractor.extract_canonical(document))
         all_entities=[item for bundle in bundles for item in bundle.entities]

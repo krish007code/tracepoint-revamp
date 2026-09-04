@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .analytics import communities, influence_metrics, timeline
-from .api_models import APIModel, AlertResponse, CommunityResponse, FileRecord, GraphResponse, InfluenceResponse, MentionResponse, MergeCandidateResponse, PatternRunResponse, QueryRequest, QueryResponse, RelationResponse, ReviewResult, TimelineResponse
+from .api_models import APIModel, AlertResponse, CommunityResponse, FilePage, FileRecord, GraphResponse, InfluenceResponse, MentionResponse, MergeCandidateResponse, PatternRunResponse, QueryRequest, QueryResponse, RelationResponse, ReviewResult, TimelineResponse
 from .audit import AuditLedger
 from .canonical import build_canonical, load_canonical, write_canonical
 from .config import Settings
@@ -27,6 +27,7 @@ from .patterns.engine import run_isolation_forest
 from .processing import DocumentProcessor
 from .resolution.service import merge_entities
 from .services import infer_source_type, read_text_file, run_query
+from .workspace_cache import workspace_cache
 
 LOGGER=logging.getLogger("tracepoint")
 settings=Settings.from_env();database=Database(settings.db_path);ledger=AuditLedger()
@@ -41,7 +42,7 @@ SOURCE_TYPES={"fir","cdr","financial","surveillance","social","other"}
 
 @asynccontextmanager
 async def lifespan(_:FastAPI):
-    database.initialize();settings.upload_dir.mkdir(parents=True,exist_ok=True);yield
+    database.initialize();settings.upload_dir.mkdir(parents=True,exist_ok=True);workspace_cache.reset();yield
 
 
 app=FastAPI(title="Trace Point Evidence Graph API",version="2.0.0",lifespan=lifespan)
@@ -56,11 +57,41 @@ async def unsupported_handler(_,exc:UnsupportedFileError):return JSONResponse(st
 def health():return {"status":"ok","storage":"sqlite","model":settings.ollama_model,"schema_version":2,"offline":True}
 
 
+FILE_AGGREGATES_SQL="""
+WITH selected AS ({selected_sql}),
+mentions AS (
+    SELECT m.document_id,COUNT(*) entity_count FROM entity_mentions m
+    JOIN selected s ON s.id=m.document_id GROUP BY m.document_id
+), relations_by_document AS (
+    SELECT ev.document_id,COUNT(DISTINCT ev.relation_id) relationship_count FROM relation_evidence ev
+    JOIN selected s ON s.id=ev.document_id GROUP BY ev.document_id
+), events_by_document AS (
+    SELECT e.source_document_id document_id,COUNT(*) event_count FROM events e
+    JOIN selected s ON s.id=e.source_document_id GROUP BY e.source_document_id
+)
+SELECT s.id,s.filename,s.source_type,s.uploaded_at,s.processing_status,s.error_message,s.content_sha256,
+       (s.structured_json IS NOT NULL) structured_ready,
+       COALESCE(m.entity_count,0) entity_count,
+       COALESCE(r.relationship_count,0) relationship_count,
+       COALESCE(e.event_count,0) event_count
+FROM selected s
+LEFT JOIN mentions m ON m.document_id=s.id
+LEFT JOIN relations_by_document r ON r.document_id=s.id
+LEFT JOIN events_by_document e ON e.document_id=s.id
+ORDER BY s.uploaded_at DESC,s.id DESC
+"""
+
+
 def _file_row(connection,document_id:int):
-    return connection.execute("""SELECT d.id,d.filename,d.source_type,d.uploaded_at,d.processing_status,d.error_message,d.content_sha256,
-        (d.structured_json IS NOT NULL) structured_ready,(SELECT COUNT(*) FROM entity_mentions m WHERE m.document_id=d.id) entity_count,
-        (SELECT COUNT(DISTINCT r.id) FROM relations r JOIN relation_evidence ev ON ev.relation_id=r.id WHERE ev.document_id=d.id) relationship_count,
-        (SELECT COUNT(*) FROM events e WHERE e.source_document_id=d.id) event_count FROM documents d WHERE d.id=?""",(document_id,)).fetchone()
+    sql=FILE_AGGREGATES_SQL.format(selected_sql="SELECT * FROM documents WHERE id=?")
+    return connection.execute(sql,(document_id,)).fetchone()
+
+
+def list_file_page(connection,limit:int,offset:int)->tuple[list[dict],int]:
+    total=int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
+    selected="SELECT * FROM documents ORDER BY uploaded_at DESC,id DESC LIMIT ? OFFSET ?"
+    rows=connection.execute(FILE_AGGREGATES_SQL.format(selected_sql=selected),(limit,offset)).fetchall()
+    return [dict(row) for row in rows],total
 
 
 def _process_document(document_id:int,canonical:dict,source_type:str)->None:
@@ -70,6 +101,7 @@ def _process_document(document_id:int,canonical:dict,source_type:str)->None:
         LOGGER.exception("Document %s extraction failed",document_id)
         with database.connect() as connection:
             connection.execute("UPDATE documents SET processing_status='failed',error_message=? WHERE id=?",(str(exc)[:1000],document_id));ledger.append(connection,"document.failed","document",document_id,{"error":str(exc)[:500]})
+    finally:workspace_cache.invalidate()
 
 
 @app.post("/files",status_code=202,response_model=FileRecord)
@@ -81,14 +113,16 @@ async def upload_file(background_tasks:BackgroundTasks,file:Annotated[UploadFile
         document_id=int(connection.execute("INSERT INTO documents(filename,source_type,raw_text,stored_path) VALUES (?,?,?,?)",(filename,resolved_type,text,str(stored_path))).lastrowid)
         canonical=build_canonical(document_id,filename,resolved_type,text,settings.llm_chunk_chars,settings.chunk_overlap);structured_path=settings.upload_dir/f"{uuid.uuid4().hex}_{Path(filename).stem}.canonical.json";write_canonical(canonical,structured_path)
         connection.execute("UPDATE documents SET structured_path=?,structured_json=?,content_sha256=? WHERE id=?",(str(structured_path),canonical.model_dump_json(),canonical.content_sha256,document_id));ledger.append(connection,"document.uploaded","document",document_id,{"filename":filename,"source_type":resolved_type,"content_sha256":canonical.content_sha256,"canonical_schema":canonical.schema_version})
+    version=workspace_cache.invalidate()
     background_tasks.add_task(_process_document,document_id,canonical.model_dump(mode="json"),resolved_type)
-    with database.connect() as connection:return dict(_file_row(connection,document_id))
+    with database.connect() as connection:result=dict(_file_row(connection,document_id))
+    return {**result,"workspace_version":version}
 
 
-@app.get("/files",response_model=list[FileRecord])
-def list_files():
-    with database.connect() as connection:
-        ids=[r[0] for r in connection.execute("SELECT id FROM documents ORDER BY uploaded_at DESC,id DESC")];return [dict(_file_row(connection,i)) for i in ids]
+@app.get("/files",response_model=FilePage)
+def list_files(limit:int=Query(100,ge=1,le=500),offset:int=Query(0,ge=0)):
+    with database.connect() as connection:items,total=list_file_page(connection,limit,offset)
+    return {"items":items,"total":total,"limit":limit,"offset":offset,"workspace_version":workspace_cache.version}
 
 
 @app.post("/files/{document_id}/retry",response_model=FileRecord)
@@ -101,8 +135,10 @@ def retry_file(document_id:int):
         with database.connect() as connection:processor.process(connection,document_id,canonical.model_dump(mode="json"),document["source_type"])
     except (ModelUnavailableError,ExtractionError) as exc:
         with database.connect() as connection:connection.execute("UPDATE documents SET processing_status='failed',error_message=? WHERE id=?",(str(exc)[:1000],document_id))
-        status=503 if isinstance(exc,ModelUnavailableError) else 504 if isinstance(exc,ModelTimeoutError) else 422;return JSONResponse(status_code=status,content={"error":str(exc),"document_id":document_id})
-    with database.connect() as connection:return dict(_file_row(connection,document_id))
+        workspace_cache.invalidate();status=503 if isinstance(exc,ModelUnavailableError) else 504 if isinstance(exc,ModelTimeoutError) else 422;return JSONResponse(status_code=status,content={"error":str(exc),"document_id":document_id})
+    version=workspace_cache.invalidate()
+    with database.connect() as connection:result=dict(_file_row(connection,document_id))
+    return {**result,"workspace_version":version}
 
 
 @app.get("/files/{document_id}/structured",response_model=APIModel)
@@ -145,7 +181,7 @@ def delete_file(document_id:int):
             try:
                 if path.is_relative_to(upload_root) and path.exists():path.unlink()
             except OSError:stored_removed=False;LOGGER.exception("Could not remove stored document %s",document_id)
-    return {"id":document_id,"deleted":True,"stored_file_removed":stored_removed}
+    workspace_cache.invalidate();return {"id":document_id,"deleted":True,"stored_file_removed":stored_removed}
 
 
 def _split(value:str|None):return [x.strip() for x in (value or "").split(",") if x.strip()]
@@ -155,7 +191,8 @@ def _split(value:str|None):return [x.strip() for x in (value or "").split(",") i
 def graph(entity_id:int|None=Query(None,ge=1),depth:int=Query(1,ge=0,le=5),document_id:int|None=None,entity_types:str|None=None,predicates:str|None=None,min_confidence:float=Query(0,ge=0,le=1),review_status:str|None=None,date_from:str|None=None,date_to:str|None=None,include_events:bool=True,include_mentions:bool=False,include_predictions:bool=False,include_rejected:bool=False,limit:int=Query(settings.graph_default_limit,ge=1,le=2000)):
     try:filters=GraphFilters(entity_id=entity_id,depth=depth,document_id=document_id,entity_types=_split(entity_types),predicates=_split(predicates),min_confidence=min_confidence,review_status=_split(review_status),date_from=date_from,date_to=date_to,include_events=include_events,include_mentions=include_mentions,include_predictions=include_predictions,include_rejected=include_rejected,limit=limit)
     except ValueError as exc:raise HTTPException(422,detail={"error":str(exc)}) from exc
-    with database.connect() as connection:return build_graph(connection,filters)
+    with database.connect() as connection:result,cache_hit,version=workspace_cache.graph(filters,lambda:build_graph(connection,filters))
+    return {**result,"workspace_version":version,"cache_hit":cache_hit}
 
 
 def _relation_detail(connection,relation_id:int):
@@ -179,7 +216,7 @@ def review_relation(relation_id:int,request:ReviewPatch):
         if not row:raise HTTPException(404,detail={"error":"Relation not found."})
         information="rejected" if request.review_status=="rejected" else "reviewed" if request.review_status=="confirmed" else None
         connection.execute("UPDATE relations SET review_status=?,information_status=COALESCE(?,information_status),updated_at=CURRENT_TIMESTAMP WHERE id=?",(request.review_status,information,relation_id));ledger.append(connection,"relation.reviewed","relation",relation_id,request.model_dump())
-    return {"id":relation_id,"review_status":request.review_status,"updated":True}
+    workspace_cache.invalidate();return {"id":relation_id,"review_status":request.review_status,"updated":True}
 
 
 @app.get("/entities/{entity_id}/mentions",response_model=list[MentionResponse])
@@ -225,7 +262,7 @@ def approve_merge(candidate_id:int):
             JOIN entities a ON a.id=c.entity_a_id JOIN entities b ON b.id=c.entity_b_id WHERE c.id=?""",(candidate_id,)).fetchone()
         if not row:raise HTTPException(404,detail={"error":"Merge candidate not found."})
         connection.execute("INSERT OR IGNORE INTO entity_merge_decisions(candidate_id,entity_a_id,entity_b_id,entity_type,entity_a_value,entity_b_value,match_score,matching_features_json,decision,document_a_id,document_b_id) VALUES (?,?,?,?,?,?,?,?, 'SAME_ENTITY',?,?)",(candidate_id,row["entity_a_id"],row["entity_b_id"],row["entity_type"],row["entity_a_value"],row["entity_b_value"],row["match_score"],row["matching_features_json"],row["document_a_id"],row["document_b_id"]));keep,remove=row["entity_a_id"],row["entity_b_id"];merge_entities(connection,keep,remove);ledger.append(connection,"entity.merge.approved","entity",keep,{"merged_entity_id":remove,"candidate_id":candidate_id,"score":row["match_score"]})
-    return {"id":candidate_id,"review_status":"confirmed","updated":True}
+    workspace_cache.invalidate();return {"id":candidate_id,"review_status":"confirmed","updated":True}
 
 
 @app.post("/entity-merge-candidates/{candidate_id}/reject",response_model=ReviewResult)
@@ -237,7 +274,7 @@ def reject_merge(candidate_id:int):
         if not row:raise HTTPException(404,detail={"error":"Merge candidate not found."})
         connection.execute("INSERT OR IGNORE INTO entity_merge_decisions(candidate_id,entity_a_id,entity_b_id,entity_type,entity_a_value,entity_b_value,match_score,matching_features_json,decision,document_a_id,document_b_id) VALUES (?,?,?,?,?,?,?,?, 'DIFFERENT_ENTITY',?,?)",(candidate_id,row["entity_a_id"],row["entity_b_id"],row["entity_type"],row["entity_a_value"],row["entity_b_value"],row["match_score"],row["matching_features_json"],row["document_a_id"],row["document_b_id"]))
         connection.execute("UPDATE entity_merge_candidates SET review_status='rejected',reviewed_at=CURRENT_TIMESTAMP WHERE id=?",(candidate_id,));ledger.append(connection,"entity.merge.rejected","merge_candidate",candidate_id,{})
-    return {"id":candidate_id,"review_status":"rejected","updated":True}
+    workspace_cache.invalidate();return {"id":candidate_id,"review_status":"rejected","updated":True}
 
 
 @app.get("/alerts",response_model=list[AlertResponse])
@@ -262,7 +299,7 @@ def review_alert(alert_id:int,request:ReviewPatch):
     with database.connect() as connection:
         if not connection.execute("SELECT id FROM alerts WHERE id=?",(alert_id,)).fetchone():raise HTTPException(404,detail={"error":"Alert not found."})
         connection.execute("UPDATE alerts SET review_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(request.review_status,alert_id));ledger.append(connection,"alert.reviewed","alert",alert_id,request.model_dump())
-    return {"id":alert_id,"review_status":request.review_status,"updated":True}
+    workspace_cache.invalidate();return {"id":alert_id,"review_status":request.review_status,"updated":True}
 
 
 @app.get("/analytics/influencers",response_model=InfluenceResponse)
@@ -286,7 +323,7 @@ def run_patterns():
         try:amount_thresholds=[float(x) for x in settings.alert_amount_thresholds.split(",") if x.strip()]
         except ValueError as exc:raise HTTPException(500,detail={"error":"TRACEPOINT_ALERT_AMOUNT_THRESHOLDS must contain comma-separated numbers."}) from exc
         ids=PatternEngine(settings.alert_contact_burst_threshold,settings.alert_shared_identifier_threshold,amount_thresholds).run(connection);isolation=run_isolation_forest(connection,settings.isolation_forest_enabled,settings.isolation_forest_min_samples,settings.isolation_forest_contamination);ledger.append(connection,"analytics.patterns.executed","analytics","patterns",{"version":"rules-v1","alert_ids":ids,"isolation_forest":isolation})
-    return {"alert_ids":ids,"created_or_existing":len(ids),"isolation_forest":isolation}
+    workspace_cache.invalidate();return {"alert_ids":ids,"created_or_existing":len(ids),"isolation_forest":isolation}
 
 
 @app.post("/query",status_code=201,response_model=QueryResponse)

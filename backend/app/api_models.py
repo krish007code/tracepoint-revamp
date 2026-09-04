@@ -10,7 +10,11 @@ class APIModel(BaseModel):
 
 
 class FileRecord(APIModel):
-    id:int;filename:str;source_type:str;uploaded_at:str;processing_status:str;error_message:str|None=None;content_sha256:str|None=None;structured_ready:int|bool;entity_count:int=0;relationship_count:int=0;event_count:int=0
+    id:int;filename:str;source_type:str;uploaded_at:str;processing_status:str;error_message:str|None=None;content_sha256:str|None=None;structured_ready:int|bool;entity_count:int=0;relationship_count:int=0;event_count:int=0;workspace_version:int|None=None
+
+
+class FilePage(APIModel):
+    items:list[FileRecord];total:int;limit:int;offset:int;workspace_version:int
 
 
 class GraphNodeResponse(APIModel):
@@ -26,7 +30,7 @@ class GraphEdgeResponse(APIModel):
 
 
 class GraphResponse(APIModel):
-    nodes:list[GraphNodeResponse];edges:list[GraphEdgeResponse];truncated:bool=False;filters:dict[str,Any]={}
+    nodes:list[GraphNodeResponse];edges:list[GraphEdgeResponse];truncated:bool=False;filters:dict[str,Any]={};workspace_version:int|None=None;cache_hit:bool=False
 
 
 class ReviewResult(APIModel):

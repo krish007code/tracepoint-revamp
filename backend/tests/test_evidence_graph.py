@@ -14,6 +14,7 @@ from app.patterns import PatternEngine
 from app.patterns.engine import run_isolation_forest
 from app.processing import DocumentProcessor
 from app.relations.retrieval import EvidenceRetriever
+from app.resolution import EntityResolver
 
 
 def mention(local_id,value,kind,start,chunk="c1",confidence=.95):
@@ -109,6 +110,73 @@ def test_structured_financial_tsv_is_parsed_without_llm():
     assert bundle.events[0].event_type=="transaction" and bundle.events[0].amount==85000
     assert bundle.relations[0].predicate=="transferred_money_to"
     assert {e.type for e in bundle.entities}>={"account","transaction"}
+
+
+def test_non_fuzzy_types_do_not_scan_candidates(tmp_path:Path):
+    db=Database(tmp_path/"non-fuzzy.db");db.initialize()
+    with db.connect() as con:
+        doc=document(con)
+        resolver=EntityResolver()
+        first=mention("d1","2026-01-01T10:00:00","date_time",0)
+        second=mention("d2","2026-01-01T10:01:00","date_time",30)
+        assert resolver.resolve(con,first,doc).decision=="DIFFERENT_ENTITY"
+        assert resolver.resolve(con,second,doc).decision=="DIFFERENT_ENTITY"
+
+
+def test_exact_non_person_entity_is_reused_across_documents(tmp_path:Path):
+    db=Database(tmp_path/"exact-location.db");db.initialize();resolver=EntityResolver()
+    with db.connect() as con:
+        first=resolver.resolve(con,mention("l1","Nagina","location",0),document(con,"a"))
+        second=resolver.resolve(con,mention("l2","Nagina","location",0),document(con,"b"))
+        assert second.decision=="SAME_ENTITY" and second.entity_id==first.entity_id
+
+
+def test_new_structured_location_skips_fuzzy_resolution(tmp_path:Path):
+    db=Database(tmp_path/"structured-location.db");db.initialize();resolver=EntityResolver()
+    with db.connect() as con:
+        doc_id=document(con)
+        item=mention("tower","TWR-IND-20","location",0)
+        item=item.model_copy(update={"extraction_method":"structured_cdr_parser"})
+        decision=resolver.resolve(con,item,doc_id)
+        assert decision.decision=="DIFFERENT_ENTITY" and decision.features["new_entity"] is True
+
+
+def test_generated_dataset_column_names_are_parsed_deterministically():
+    cdr="call_id,caller_id,caller_phone,callee_id,callee_phone,timestamp,duration_sec,cell_tower_id,call_type\nC1,P1,+919876543210,P2,+919811111111,2026-01-01T10:00:00,60,TWR-1,voice"
+    cdr_bundle=DeterministicExtractor().extract_canonical(build_canonical(1,"cdr-case.csv","cdr",cdr,2000).model_dump(mode="json"))
+    assert len(cdr_bundle.events)==1 and cdr_bundle.relations[0].predicate=="contacted"
+
+    financial="txn_id,entity_id,account_number,ifsc,timestamp,amount_inr,txn_type,counterparty_account\nT1,P1,ACC001,IFSC1,2026-01-01T12:00:00,85000,debit,ACC002"
+    financial_bundle=DeterministicExtractor().extract_canonical(build_canonical(2,"financial-record-case.csv","financial",financial,2000).model_dump(mode="json"))
+    assert financial_bundle.events[0].amount==85000 and financial_bundle.relations[0].predicate=="transferred_money_to"
+
+    social="post_id,entity_id,handle,timestamp,platform,post_text\nS1,P1,@asha,2026-01-01T13:00:00,X,Test post"
+    social_bundle=DeterministicExtractor().extract_canonical(build_canonical(3,"social-record-case.csv","social",social,2000).model_dump(mode="json"))
+    assert social_bundle.events[0].event_type=="message"
+    assert any(entity.type=="social_handle" for entity in social_bundle.entities)
+
+
+def test_generated_fir_is_parsed_without_named_model():
+    raw="""FIRST INFORMATION REPORT
+FIR No(s): 149 of 2023, 150 of 2023
+Police Station: Nagina, District: Nuh, Haryana
+Date of Incident: 2023-07-31
+Date of FIR: 2023-08-01
+Sections: 120B IPC
+
+Named Accused: Mamman Khan
+Total Accused (approx): 1
+
+Summary of Offence:
+The accused allegedly participated in communal violence.
+"""
+    canonical=build_canonical(4,"fir-case.txt","fir",raw,2000).model_dump(mode="json")
+    class MustNotRun:
+        def extract_canonical(self,_):raise AssertionError("named model should not run")
+    bundle=HybridExtractor(MustNotRun()).extract_canonical(canonical)
+    assert bundle.events[0].event_type=="incident"
+    assert {entity.type for entity in bundle.entities}>={"person","case","location","date_time"}
+    assert len(bundle.relations)==2
 
 
 def test_hybrid_dedup_remaps_relation_local_ids():

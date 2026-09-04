@@ -35,16 +35,23 @@ class EntityResolver:
         exact=connection.execute("SELECT id,resolution_confidence FROM entities WHERE type=? AND normalized_value=? ORDER BY resolution_confidence DESC,id LIMIT 1",(mention.type,normalized)).fetchone()
         if exact:
             seen_here=connection.execute("SELECT 1 FROM entity_mentions WHERE entity_id=? AND document_id=? LIMIT 1",(exact["id"],document_id)).fetchone()
-            if mention.type in STRONG_TYPES or seen_here:
+            if mention.type != "person" or seen_here:
                 return ResolutionDecision(exact["id"],float(exact["resolution_confidence"]),"SAME_ENTITY",{"exact_normalized":True,"strong_identifier":mention.type in STRONG_TYPES,"same_document":bool(seen_here),"score":1.0})
         alias=connection.execute("SELECT e.id,e.resolution_confidence,a.confidence alias_confidence FROM entity_aliases a JOIN entities e ON e.id=a.entity_id WHERE e.type=? AND a.normalized_alias=? AND a.review_status='confirmed' ORDER BY a.confidence DESC LIMIT 1",(mention.type,normalized)).fetchone()
         if alias:
             return ResolutionDecision(alias["id"],min(float(alias["resolution_confidence"]),float(alias["alias_confidence"])),"SAME_ENTITY",{"exact_alias":True,"score":.99})
+        # Fuzzy resolution is meaningful only for human-readable names and
+        # places. Identifiers and timestamps should be inserted directly after
+        # exact/alias lookup; scanning every existing timestamp is quadratic.
+        structured_exact = mention.extraction_method.startswith("structured_") and mention.type != "person"
+        if structured_exact or mention.type not in {"person", "organization", "location"}:
+            created=self._create(connection,mention,document_id,1.0,"unreviewed")
+            return ResolutionDecision(created,1.0,"DIFFERENT_ENTITY",{"score":0.0,"new_entity":True})
         candidates=connection.execute("SELECT id,canonical_value,normalized_value FROM entities WHERE type=? ORDER BY id",(mention.type,)).fetchall()
+        current_ids={r[0] for r in connection.execute("SELECT DISTINCT entity_id FROM entity_mentions WHERE document_id=?",(document_id,))}
         best=None
         for candidate in candidates:
             contexts=" ".join(r[0] for r in connection.execute("SELECT context FROM entity_mentions WHERE entity_id=? ORDER BY confidence DESC LIMIT 3",(candidate["id"],)))
-            current_ids={r[0] for r in connection.execute("SELECT DISTINCT entity_id FROM entity_mentions WHERE document_id=?",(document_id,))}
             neighbors={r[0] for r in connection.execute("SELECT CASE WHEN subject_entity_id=? THEN object_entity_id ELSE subject_entity_id END FROM relations WHERE subject_entity_id=? OR object_entity_id=?",(candidate["id"],candidate["id"],candidate["id"]))}
             shared_ids=current_ids&neighbors
             shared_types={r[0] for r in connection.execute(f"SELECT type FROM entities WHERE id IN ({','.join('?' for _ in shared_ids)})",tuple(shared_ids))} if shared_ids else set()

@@ -24,13 +24,14 @@ PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 ALIASES = {
-    "caller": ("caller", "from_number", "calling_number"), "callee": ("callee", "to_number", "called_number"),
-    "timestamp": ("timestamp", "time", "date_time", "datetime"), "duration": ("duration", "duration_seconds"),
-    "location": ("tower", "tower_location", "location", "observed_location"), "imei": ("imei",), "imsi": ("imsi",),
-    "sender": ("sender_account", "from_account", "sender", "account_holder"), "receiver": ("receiver_account", "to_account", "receiver", "counterparty"),
-    "amount": ("amount", "value"), "currency": ("currency",), "reference": ("transaction_reference", "transaction_id", "reference", "txn_id"),
+    "caller": ("caller", "caller_phone", "from_number", "calling_number"), "callee": ("callee", "callee_phone", "to_number", "called_number"),
+    "timestamp": ("timestamp", "time", "date_time", "datetime"), "duration": ("duration", "duration_sec", "duration_seconds"),
+    "location": ("tower", "tower_location", "cell_tower_id", "location", "observed_location"), "imei": ("imei",), "imsi": ("imsi",),
+    "sender": ("sender_account", "account_number", "from_account", "sender", "account_holder"), "receiver": ("receiver_account", "counterparty_account", "to_account", "receiver", "counterparty"),
+    "amount": ("amount", "amount_inr", "value"), "currency": ("currency",), "reference": ("transaction_reference", "transaction_id", "reference", "txn_id"),
     "channel": ("channel",), "person": ("person", "name", "subject"), "vehicle": ("vehicle", "registration"),
-    "associated": ("associated_people", "associated_person", "companion"),
+    "associated": ("associated_people", "associated_person", "companion"), "handle": ("handle", "social_handle"),
+    "platform": ("platform",), "content": ("post_text", "content", "message"),
 }
 
 
@@ -45,6 +46,7 @@ def _normal_type(field: str, value: str) -> str:
     if field == "reference": return "transaction"
     if field == "timestamp": return "date_time"
     if field in {"imei", "imsi", "vehicle", "person", "location"}: return field
+    if field == "handle": return "social_handle"
     if field == "associated": return "person"
     return "organization"
 
@@ -71,14 +73,67 @@ class DeterministicExtractor:
                     if key in seen: continue
                     seen.add(key)
                     entities.append(self._mention(entity_type, value, text, local_start, local_end, base, chunk["id"], .99))
-        if document["source_type"] in {"cdr", "financial", "surveillance"}:
+        if document["source_type"] in {"cdr", "financial", "surveillance", "social"}:
             structured = self._structured(document)
             # Keep structured local IDs: relations/events reference them. Hybrid deduplication
             # later selects the higher-confidence structured mention at identical offsets.
             entities.extend(structured.entities)
             relations.extend(structured.relations)
             events.extend(structured.events)
+        elif document["source_type"] == "fir" and str(document["chunks"][0]["text"]).lstrip().startswith("FIRST INFORMATION REPORT"):
+            structured = self._generated_fir(document)
+            entities.extend(structured.entities)
+            relations.extend(structured.relations)
+            events.extend(structured.events)
         return ExtractionBundle(entities=entities, relations=relations, events=events, coreferences=[], extractor_name=self.name, extractor_version=self.version)
+
+    def _generated_fir(self, document: dict[str, Any]) -> ExtractionBundle:
+        raw = ""
+        for chunk in sorted(document["chunks"], key=lambda c: int(c["sequence"])):
+            start = int(chunk["start_character"]); text = str(chunk["text"])
+            if len(raw) < start: raw += " " * (start - len(raw))
+            raw += text[max(0, len(raw) - start):]
+
+        entities: list[ExtractedMention] = []; relations: list[ExtractedRelation] = []; events: list[ExtractedEvent] = []
+
+        def add_values(label: str, entity_type: str) -> list[ExtractedMention]:
+            match = re.search(rf"^{re.escape(label)}:\s*(.+)$", raw, re.M)
+            if not match or match.group(1).strip().casefold().startswith("not specified"):
+                return []
+            result = []
+            cursor = match.start(1)
+            for index, value in enumerate(part.strip() for part in match.group(1).split(",")):
+                if not value: continue
+                start = raw.find(value, cursor, match.end(1)); cursor = start + len(value)
+                local = f"fir-{entity_type}-{start}-{index}"
+                mention = ExtractedMention(local_id=local,type=entity_type,value=value,context=match.group(0),start_offset=start,end_offset=start+len(value),confidence=.99,extraction_method="structured_fir_parser",chunk_id=self._chunk_for(document,start))
+                entities.append(mention); result.append(mention)
+            return result
+
+        cases = add_values("FIR No(s)", "case")
+        accused = add_values("Named Accused", "person")
+        locations = []
+        location_match = re.search(r"^Police Station:\s*(.*?),\s*District:\s*(.*?),\s*([^\r\n]*)$", raw, re.M)
+        if location_match:
+            for index, value in enumerate(part.strip() for part in location_match.groups()):
+                if not value: continue
+                start = raw.find(value, location_match.start(), location_match.end())
+                mention = ExtractedMention(local_id=f"fir-location-{start}-{index}",type="location",value=value,context=location_match.group(0),start_offset=start,end_offset=start+len(value),confidence=.98,extraction_method="structured_fir_parser",chunk_id=self._chunk_for(document,start))
+                entities.append(mention); locations.append(mention)
+        incident_date = ""
+        for label in ("Date of Incident", "Date of FIR"):
+            date_mentions = add_values(label, "date_time")
+            if label == "Date of Incident" and date_mentions: incident_date = date_mentions[0].value
+        accused_match = re.search(r"^Named Accused:\s*(.+)$", raw, re.M)
+        if accused_match and cases:
+            for person in accused:
+                for case in cases:
+                    relations.append(ExtractedRelation(subject_local_id=person.local_id,predicate="participant_in",object_local_id=case.local_id,evidence_text=accused_match.group(0),start_offset=accused_match.start(),end_offset=accused_match.end(),confidence=.98,grounding_confidence=1,extraction_method="structured_fir_parser",chunk_id=self._chunk_for(document,accused_match.start()),alleged=True))
+        summary_match = re.search(r"^Summary of Offence:\s*\r?\n(.+)$", raw, re.M)
+        if summary_match:
+            participants=[EventParticipantInput(entity_local_id=person.local_id,role="accused",confidence=.98) for person in accused]
+            events.append(ExtractedEvent(event_type="incident",event_time=incident_date or None,location_local_id=locations[0].local_id if locations else None,description=summary_match.group(1).strip(),confidence=.98,extraction_method="structured_fir_parser",chunk_id=self._chunk_for(document,summary_match.start(1)),evidence_text=summary_match.group(1),start_offset=summary_match.start(1),end_offset=summary_match.end(1),participants=participants))
+        return ExtractionBundle(entities=entities,relations=relations,events=events,coreferences=[],extractor_name=self.name,extractor_version=self.version)
 
     def _structured(self, document: dict[str, Any]) -> ExtractionBundle:
         raw = ""
@@ -104,10 +159,10 @@ class DeterministicExtractor:
             cursor = row_start + len(row_text)
             chunk = self._chunk_for(document, row_start)
             values: dict[str, ExtractedMention] = {}
-            keys = ("caller", "callee", "timestamp", "location", "imei", "imsi") if document["source_type"] == "cdr" else (("sender", "receiver", "amount", "currency", "timestamp", "reference", "location", "channel") if document["source_type"] == "financial" else ("person", "vehicle", "location", "timestamp", "associated"))
+            keys = ("caller", "callee", "timestamp", "location", "imei", "imsi") if document["source_type"] == "cdr" else (("sender", "receiver", "amount", "currency", "timestamp", "reference", "location", "channel") if document["source_type"] == "financial" else (("handle", "timestamp", "platform", "content") if document["source_type"] == "social" else ("person", "vehicle", "location", "timestamp", "associated")))
             for key in keys:
                 value = _field(row, key)
-                if not value or key in {"amount", "currency", "channel"}: continue
+                if not value or key in {"amount", "currency", "channel", "content"}: continue
                 local = f"row-{index}-{key}"
                 pos = raw.find(value, row_start, max(row_start + len(row_text), row_start + 1))
                 if pos < 0: pos = row_start
@@ -126,6 +181,10 @@ class DeterministicExtractor:
                 participants=[EventParticipantInput(entity_local_id=values["person"].local_id,role="observed_person",confidence=.97)]
                 if "associated" in values: participants.append(EventParticipantInput(entity_local_id=values["associated"].local_id,role="associated_person",confidence=.9))
                 events.append(ExtractedEvent(event_type="observation",event_time=_field(row,"timestamp") or None,description=row_text,confidence=.97,extraction_method="structured_surveillance_parser",chunk_id=chunk,evidence_text=row_text,start_offset=row_start,end_offset=row_start+len(row_text),location_local_id=values.get("location").local_id if values.get("location") else None,participants=participants))
+            elif document["source_type"] == "social" and "handle" in values:
+                evidence_end=row_start+len(row_text);content=_field(row,"content")
+                participants=[EventParticipantInput(entity_local_id=values["handle"].local_id,role="author",confidence=.99)]
+                events.append(ExtractedEvent(event_type="message",event_time=_field(row,"timestamp") or None,description=content or row_text,confidence=.99,extraction_method="structured_social_parser",chunk_id=chunk,evidence_text=row_text,start_offset=row_start,end_offset=evidence_end,participants=participants))
         return ExtractionBundle(entities=entities,relations=relations,events=events,coreferences=[],extractor_name=self.name,extractor_version=self.version)
 
     @staticmethod

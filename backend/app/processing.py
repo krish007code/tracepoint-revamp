@@ -35,7 +35,7 @@ class DocumentProcessor:
                 from .resolution import normalize
                 target_type=connection.execute("SELECT type FROM entities WHERE id=?",(target[0],)).fetchone()[0]
                 connection.execute("INSERT OR IGNORE INTO entity_aliases(entity_id,alias,normalized_alias,source_document_id,confidence,review_status) VALUES (?,?,?,?,?,'unreviewed')",(target[0],coref.reference,normalize(target_type,coref.reference),document_id,coref.confidence))
-        reliability=self.structured_reliability if source_type in {"cdr","financial","surveillance"} else self.narrative_reliability; relation_ids=[]
+        reliability=self.structured_reliability if source_type in {"cdr","financial","surveillance","social"} else self.narrative_reliability; relation_ids=[]
         for relation in bundle.relations:
             relation_id=store_relation(connection,relation,local_entities,document_id,reliability)
             if relation_id:relation_ids.append(relation_id)

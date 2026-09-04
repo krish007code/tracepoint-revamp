@@ -114,9 +114,11 @@ CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, e
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE INDEX IF NOT EXISTS idx_entities_type_normalized ON entities(type,normalized_value);
 CREATE INDEX IF NOT EXISTS idx_mentions_entity ON entity_mentions(entity_id);
+CREATE INDEX IF NOT EXISTS idx_mentions_entity_document ON entity_mentions(entity_id,document_id);
 CREATE INDEX IF NOT EXISTS idx_mentions_document_chunk ON entity_mentions(document_id,chunk_id);
 CREATE INDEX IF NOT EXISTS idx_relations_subject ON relations(subject_entity_id,predicate);
 CREATE INDEX IF NOT EXISTS idx_relations_object ON relations(object_entity_id,predicate);
+CREATE INDEX IF NOT EXISTS idx_relations_lookup ON relations(subject_entity_id,predicate,object_entity_id,negated,hypothetical,event_time);
 CREATE INDEX IF NOT EXISTS idx_relation_evidence_document ON relation_evidence(document_id,chunk_id);
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(event_time);
 CREATE INDEX IF NOT EXISTS idx_alerts_review ON alerts(review_status,severity);

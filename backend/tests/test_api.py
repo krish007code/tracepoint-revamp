@@ -10,6 +10,7 @@ from app.database import Database
 from app.services import DocumentProcessor
 from app.domain import ExtractionBundle, ExtractedMention, ExtractedRelation
 from app.extraction import HybridExtractor
+from app.workspace_cache import workspace_cache
 
 
 class FakeExtractor:
@@ -51,6 +52,9 @@ def test_upload_graph_detail_and_query(tmp_path: Path, monkeypatch):
         analysis = client.get(f"/files/{uploaded.json()['id']}/analysis").json()
         assert analysis["schema_version"] == "tracepoint.analysis.v2"
         assert analysis["overview"]["entity_count"] == 2
+        page=client.get("/files?limit=1&offset=0").json()
+        assert page["total"]==1 and page["limit"]==1 and page["offset"]==0
+        assert len(page["items"])==1 and page["items"][0]["entity_count"]==2 and page["items"][0]["relationship_count"]==1
         graph = client.get("/graph").json()
         assert len(graph["nodes"]) == 2 and len(graph["edges"]) == 1
         assert graph["edges"][0]["predicate"] == "associated_with"
@@ -66,7 +70,8 @@ def test_upload_graph_detail_and_query(tmp_path: Path, monkeypatch):
         assert len(client.get("/history").json()) == 1
         removed = client.delete(f"/files/{uploaded.json()['id']}")
         assert removed.status_code == 200 and removed.json()["deleted"]
-        assert client.get("/files").json() == []
+        empty_page=client.get("/files").json()
+        assert empty_page["items"] == [] and empty_page["total"] == 0
         empty_graph=client.get("/graph").json()
         assert empty_graph["nodes"] == [] and empty_graph["edges"] == []
         assert list(settings.upload_dir.iterdir()) == []
@@ -100,3 +105,35 @@ def test_offline_structured_cdr_api_smoke(tmp_path:Path,monkeypatch):
         graph=client.get("/graph?include_events=true").json();assert any(e["predicate"]=="contacted" for e in graph["edges"]);assert any(n["node_kind"]=="event" for n in graph["nodes"])
         events=client.get("/analytics/timeline").json();assert events and events[0]["event_type"]=="call"
         assert client.post("/analytics/run-patterns").status_code==200
+
+
+def test_files_page_uses_constant_query_count_and_returns_totals(tmp_path:Path):
+    db=Database(tmp_path/"files.db");db.initialize()
+    with db.connect() as connection:
+        for index in range(25):
+            connection.execute("INSERT INTO documents(filename,source_type,raw_text,processing_status) VALUES (?,?,?,'done')",(f"file-{index}.txt","other","fixture"))
+        statements=[];connection.set_trace_callback(statements.append)
+        first,total=main.list_file_page(connection,10,0)
+        first_query_count=sum(statement.lstrip().upper().startswith(("SELECT","WITH")) for statement in statements)
+        statements.clear();second,total_again=main.list_file_page(connection,10,10)
+        second_query_count=sum(statement.lstrip().upper().startswith(("SELECT","WITH")) for statement in statements)
+    assert len(first)==10 and len(second)==10 and total==total_again==25
+    assert first_query_count==second_query_count==2
+    assert first[0]["id"]>second[0]["id"]
+
+
+def test_graph_cache_reuses_version_and_invalidates_after_review(tmp_path:Path,monkeypatch):
+    settings=Settings(tmp_path/"cache.db",tmp_path/"uploads","http://127.0.0.1:11434","test",1,False)
+    monkeypatch.setattr(main,"settings",settings);monkeypatch.setattr(main,"database",Database(settings.db_path));monkeypatch.setattr(main,"processor",DocumentProcessor(FakeExtractor(),AuditLedger()))
+    with TestClient(main.app) as client:
+        uploaded=client.post("/files",data={"source_type":"financial"},files={"file":("cache.csv",b"Meera Shah,Northstar Traders","text/csv")})
+        assert uploaded.status_code==202 and uploaded.json()["workspace_version"]
+        workspace_cache.graph_build_count=0
+        first=client.get("/graph").json();second=client.get("/graph").json()
+        assert first["cache_hit"] is False and second["cache_hit"] is True
+        assert workspace_cache.graph_build_count==1
+        relation_id=first["edges"][0]["relation_id"]
+        assert client.patch(f"/relations/{relation_id}/review",json={"review_status":"confirmed","reviewer_role":"investigator"}).status_code==200
+        third=client.get("/graph").json()
+        assert third["cache_hit"] is False and third["workspace_version"]>second["workspace_version"]
+        assert workspace_cache.graph_build_count==2
