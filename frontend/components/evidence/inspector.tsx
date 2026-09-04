@@ -1,6 +1,6 @@
 "use client";
 
-import {Activity,AlertTriangle,Check,ChevronLeft,FileText,Link2,Network,X} from "lucide-react";
+import {Activity,AlertTriangle,Check,FileText,Link2,Network,X} from "lucide-react";
 import {connectionBasis,confidenceLabel,entityLabel,factualStatement,informationLabel,labelledEvidence,pct,predicateLabel,reviewLabel,sourceReference,unknowns,whyPath} from "@/lib/presentation";
 import type {DocumentAnalysis,DocumentRecord,EntityDetail,GraphEdge,RelationDetail,ReviewStatus,TimelineEvent} from "@/lib/types";
 
@@ -15,7 +15,7 @@ export function Inspector(props:Props){const{relation,edge,records,entity,report
  {path.length>1?<PathDetail edges={path}/>:current?<ConnectionDetail item={current} records={records} relation={relation} busy={busy} canReview={canReview} onReview={onReview} onInspectRelation={onInspectRelation}/>:entity?<EntityInspector entity={entity} files={files} timeline={timeline} onInspectRelation={onInspectRelation}/>:report?<SourceInspector report={report}/>:<Empty/>}
  </div></aside>}
 
-function ConnectionDetail({item,records,relation,busy,canReview,onReview,onInspectRelation}:{item:GraphEdge|RelationDetail;records:GraphEdge[];relation:RelationDetail|null;busy:boolean;canReview:boolean;onReview:(s:ReviewStatus)=>void;onInspectRelation:(id:number)=>void}){const s="subject_value" in item?item.subject_value:item.subject_value??String(item.source),o="object_value" in item?item.object_value:item.object_value??String(item.target);return <div className="detail-stack">
+function ConnectionDetail({item,records,relation,busy,canReview,onReview,onInspectRelation}:{item:GraphEdge|RelationDetail;records:GraphEdge[];relation:RelationDetail|null;busy:boolean;canReview:boolean;onReview:(s:ReviewStatus)=>void;onInspectRelation:(id:number)=>void}){const s=item.subject_value??("source" in item?String(item.source):`Entity ${item.subject_entity_id}`),o=item.object_value??("target" in item?String(item.target):`Entity ${item.object_entity_id}`);return <div className="detail-stack">
  <div className="status-line"><Status status={item.review_status}/><span className="evidence-kind">{informationLabel(item.information_status)}</span></div>
  <section className="inspector-lead"><span className="relation-line"><strong>{s}</strong><em>{predicateLabel(item.predicate)}</em><strong>{o}</strong></span><p>{factualStatement(item)}</p></section>
  <section className="inspector-section"><h3>Why this connection exists</h3><div className="basis-row"><Link2 size={18}/><span><strong>{connectionBasis(item)}</strong><small>{item.predicate==="participant_in"?"The entity is linked to a recorded event.":item.predicate==="mentioned_with"?"Both entities occur in one passage; this is not a direct factual relation.":item.information_status==="predicted"?"A model proposed this link; the source does not record it as fact.":"The stored predicate and direction are preserved from extraction."}</small></span></div></section>
